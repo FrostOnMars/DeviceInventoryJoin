@@ -11,11 +11,11 @@ namespace DeviceInventoryJoin
         static void Main()
         {
             // ==========================
-            // CONFIG (edit this section to match your specific sheet setup)
+            // CONFIG (edit this section to match sheet setup)
             // ==========================
             var config = new JoinConfig
             {
-                FilePath = @"C:\Users\document\FilePath.xlsx",
+                FilePath = @"C:\Users\director\filepath.xlsx",
 
                 // Input sheets for joining
                 LeftSheetName = "DeviceInventory 4-29", 
@@ -38,7 +38,14 @@ namespace DeviceInventoryJoin
                 ],
             };
 
-            using var wb = OpenAndLoadWorksheet(config, out var inventoryWs, out var usersWs);
+
+            Console.WriteLine("Opening workbook...");
+            using var wb = new XLWorkbook(config.FilePath);
+
+
+            var inventoryWs = wb.Worksheet(config.LeftSheetName);
+            var usersWs = wb.Worksheet(config.RightSheetName);
+
 
             Console.WriteLine("Building Users lookup...");
             var usersLookup = BuildUsersLookup(usersWs, config);
@@ -52,25 +59,6 @@ namespace DeviceInventoryJoin
             Console.WriteLine($"Done. Sheet created: {config.OutputSheetName}");
         }
 
-        private static XLWorkbook OpenAndLoadWorksheet(JoinConfig config, out IXLWorksheet inventoryWs,
-            out IXLWorksheet usersWs)
-        {
-            XLWorkbook? wb = null;
-            try
-            {
-                Console.WriteLine("Opening workbook...");
-                wb = new XLWorkbook(config.FilePath);
-
-                inventoryWs = wb.Worksheet(config.LeftSheetName);
-                usersWs = wb.Worksheet(config.RightSheetName);
-                return wb;
-            }
-            catch
-            {
-                wb?.Dispose();
-                throw;
-            }
-        }
 
         /// <summary>
         /// Users lookup:
