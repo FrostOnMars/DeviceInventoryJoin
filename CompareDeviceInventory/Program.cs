@@ -8,124 +8,184 @@ namespace DeviceInventoryJoin
 {
     internal partial class Program
     {
-        static void Main(string[] args)
+        static void Main()
         {
-            var filePath = @"C:\Users\document\FilePath.xlsx";
+            // ==========================
+            // CONFIG (edit this section to match your specific sheet setup)
+            // ==========================
+            var config = new JoinConfig
+            {
+                FilePath = @"C:\Users\document\FilePath.xlsx",
 
-            // Input sheet
-            var inventorySheetName = "DeviceInventory 4-29";
-            var usersSheetName = "Users";
+                // Input sheets for joining
+                LeftSheetName = "DeviceInventory 4-29", 
+                RightSheetName = "Users",                   
 
-            // Output sheet 
-            var outputSheetName = "Joined";
+                // Output sheet 
+                OutputSheetName = "Joined",   
+                OverwriteOutputSheet = true,
 
-            Console.WriteLine("Opening workbook...");
-            using var wb = new XLWorkbook(filePath);
+                // Join keys (headers in each sheet)
+                InventoryJoinKeyHeader = "displayName",    // Change these values to match your desired key
+                UsersJoinKeyHeader = "displayName",
 
-            var inventoryWs = wb.Worksheet(inventorySheetName);
-            var usersWs = wb.Worksheet(usersSheetName);
+                // Columns to bring from the Right sheet into the Left sheet's data for the Join
+                // Key = Users column header, Value = Output column header (can be the same or renamed)
+                ColumnsToBringOver =
+                [
+                    new BringOverColumn(UsersHeader: "department", OutputHeader: "department"),
+                    new BringOverColumn(UsersHeader: "jobTitle", OutputHeader: "jobTitle")
+                ],
+            };
+
+            using var wb = OpenAndLoadWorksheet(config, out var inventoryWs, out var usersWs);
 
             Console.WriteLine("Building Users lookup...");
-            var usersLookup = BuildUsersLookup(usersWs);
+            var usersLookup = BuildUsersLookup(usersWs, config);
 
             Console.WriteLine("Creating output sheet...");
-            CreateJoinedSheet(wb, inventoryWs, usersLookup, outputSheetName);
+            CreateJoinedSheet(wb, inventoryWs, usersLookup, config);
 
             Console.WriteLine("Saving workbook...");
             wb.Save();
 
-            Console.WriteLine("Done. Sheet created: " + outputSheetName);
+            Console.WriteLine($"Done. Sheet created: {config.OutputSheetName}");
+        }
+
+        private static XLWorkbook OpenAndLoadWorksheet(JoinConfig config, out IXLWorksheet inventoryWs,
+            out IXLWorksheet usersWs)
+        {
+            XLWorkbook? wb = null;
+            try
+            {
+                Console.WriteLine("Opening workbook...");
+                wb = new XLWorkbook(config.FilePath);
+
+                inventoryWs = wb.Worksheet(config.LeftSheetName);
+                usersWs = wb.Worksheet(config.RightSheetName);
+                return wb;
+            }
+            catch
+            {
+                wb?.Dispose();
+                throw;
+            }
         }
 
         /// <summary>
-        /// Reads the Users sheet and builds a lookup by normalized displayName.
+        /// Users lookup:
+        /// Key = normalized join key (e.g., displayName)
+        /// Value = dictionary of (usersHeader -> value) for each column we want to bring over
         /// </summary>
-        private static Dictionary<string, (string Department, string JobTitle)> BuildUsersLookup(IXLWorksheet usersWs)
+        private static Dictionary<string, Dictionary<string, string>> BuildUsersLookup(IXLWorksheet usersWs, JoinConfig config)
         {
-            // Find header columns by name
             var headerRow = usersWs.FirstRowUsed();
-            var colDisplayName = FindColumnIndex(headerRow, "displayName");
-            var colDepartment = FindColumnIndex(headerRow, "department");
-            var colJobTitle = FindColumnIndex(headerRow, "jobTitle");
 
-            var lookup = new Dictionary<string, (string Department, string JobTitle)>(StringComparer.OrdinalIgnoreCase);
+            var usersKeyCol = FindColumnIndex(headerRow, config.UsersJoinKeyHeader);
 
-            // Data begins after header row
+            // Pre-resolve the column indices for all bring-over columns (fast + validates headers exist)
+            var bringOverColIndices = config.ColumnsToBringOver.ToDictionary(
+                c => c.UsersHeader,
+                c => FindColumnIndex(headerRow, c.UsersHeader),
+                StringComparer.OrdinalIgnoreCase
+            );
+
+            var lookup = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
+
             foreach (var row in usersWs.RowsUsed().Skip(1))
             {
-                var displayName = row.Cell(colDisplayName).GetString();
-                if (string.IsNullOrWhiteSpace(displayName))
+                var rawKey = row.Cell(usersKeyCol).GetString();
+                if (string.IsNullOrWhiteSpace(rawKey))
                     continue;
 
-                var key = NormalizeKey(displayName);
+                var key = NormalizeKey(rawKey);
 
-                var department = row.Cell(colDepartment).GetString();
-                var jobTitle = row.Cell(colJobTitle).GetString();
+                var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var kvp in bringOverColIndices)
+                {
+                    var usersHeader = kvp.Key;
+                    var colIndex = kvp.Value;
 
-                lookup[key] = (department, jobTitle);
+                    values[usersHeader] = row.Cell(colIndex).GetString();
+                }
+
+                // Current behavior: last-in wins if duplicate keys exist
+                lookup[key] = values;
             }
 
             return lookup;
         }
 
-        /// <summary>
-        /// Creates (or recreates) an output sheet where inventory rows are copied and department/jobTitle appended.
-        /// </summary>
         private static void CreateJoinedSheet(
             XLWorkbook wb,
             IXLWorksheet inventoryWs,
-            Dictionary<string, (string Department, string JobTitle)> usersLookup,
-            string outputSheetName)
+            Dictionary<string, Dictionary<string, string>> usersLookup,
+            JoinConfig config)
         {
-            // Delete existing output sheet if it exists
-            var existing = wb.Worksheets.FirstOrDefault(ws => ws.Name.Equals(outputSheetName, StringComparison.OrdinalIgnoreCase));
-            if (existing != null)
-                wb.Worksheets.Delete(existing.Name);
+            if (config.OverwriteOutputSheet)
+            {
+                var existing = wb.Worksheets.FirstOrDefault(ws =>
+                    ws.Name.Equals(config.OutputSheetName, StringComparison.OrdinalIgnoreCase));
 
-            var outputWs = wb.AddWorksheet(outputSheetName);
+                if (existing != null)
+                    wb.Worksheets.Delete(existing.Name);
+            }
 
-            // Identify inventory headers
+            var outputWs = wb.AddWorksheet(config.OutputSheetName);
+
             var invHeaderRow = inventoryWs.FirstRowUsed();
             var invLastCol = invHeaderRow.LastCellUsed().Address.ColumnNumber;
 
-            // Find displayName column in inventory
-            var invColDisplayName = FindColumnIndex(invHeaderRow, "displayName");
+            var invKeyCol = FindColumnIndex(invHeaderRow, config.InventoryJoinKeyHeader);
 
-            // Copy headers
+            // 1) Copy inventory headers
             for (var c = 1; c <= invLastCol; c++)
-            {
                 outputWs.Cell(1, c).Value = invHeaderRow.Cell(c).Value;
+
+            // 2) Append bring-over headers
+            var outputColMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var nextCol = invLastCol + 1;
+
+            foreach (var bringOver in config.ColumnsToBringOver)
+            {
+                outputWs.Cell(1, nextCol).Value = bringOver.OutputHeader;
+                outputColMap[bringOver.UsersHeader] = nextCol;
+                nextCol++;
             }
 
-            // Append new headers
-            var outColDepartment = invLastCol + 1;
-            var outColJobTitle = invLastCol + 2;
-
-            outputWs.Cell(1, outColDepartment).Value = "department";
-            outputWs.Cell(1, outColJobTitle).Value = "jobTitle";
-
-            // Copy inventory rows + joined columns
+            // 3) Copy inventory rows + join values
             var outRow = 2;
             foreach (var invRow in inventoryWs.RowsUsed().Skip(1))
             {
-                // Copy inventory row cells
+                // Copy inventory cells
                 for (var c = 1; c <= invLastCol; c++)
                     outputWs.Cell(outRow, c).Value = invRow.Cell(c).Value;
 
-                // Join lookup
-                var displayName = invRow.Cell(invColDisplayName).GetString();
-                var key = NormalizeKey(displayName);
+                // Join
+                var rawKey = invRow.Cell(invKeyCol).GetString();
+                var key = NormalizeKey(rawKey);
 
-                if (!string.IsNullOrWhiteSpace(key) && usersLookup.TryGetValue(key, out var userData))
+                if (!string.IsNullOrWhiteSpace(key) && usersLookup.TryGetValue(key, out var userFields))
                 {
-                    outputWs.Cell(outRow, outColDepartment).Value = userData.Department;
-                    outputWs.Cell(outRow, outColJobTitle).Value = userData.JobTitle;
+                    foreach (var bringOver in config.ColumnsToBringOver)
+                    {
+                        var usersHeader = bringOver.UsersHeader;
+                        var outCol = outputColMap[usersHeader];
+
+                        userFields.TryGetValue(usersHeader, out var value);
+                        outputWs.Cell(outRow, outCol).Value = value ?? "";
+                    }
+
                 }
                 else
                 {
-                    // Leave blank if not found
-                    outputWs.Cell(outRow, outColDepartment).Value = "";
-                    outputWs.Cell(outRow, outColJobTitle).Value = "";
+                    // Not found: leave bring-over columns blank
+                    foreach (var bringOver in config.ColumnsToBringOver)
+                    {
+                        var outCol = outputColMap[bringOver.UsersHeader];
+                        outputWs.Cell(outRow, outCol).Value = "";
+                    }
+
                 }
 
                 outRow++;
@@ -141,9 +201,6 @@ namespace DeviceInventoryJoin
             outputWs.SheetView.FreezeRows(1);
         }
 
-        /// <summary>
-        /// Finds a column index in a header row by matching the header text (case-insensitive).
-        /// </summary>
         private static int FindColumnIndex(IXLRow headerRow, string headerName)
         {
             foreach (var cell in headerRow.CellsUsed())
@@ -156,20 +213,38 @@ namespace DeviceInventoryJoin
             throw new InvalidOperationException($"Could not find required column '{headerName}' in header row.");
         }
 
-        /// <summary>
-        /// Normalizes displayName for reliable matching (trim, collapse whitespace).
-        /// </summary>
         private static string NormalizeKey(string input)
         {
             if (string.IsNullOrWhiteSpace(input))
                 return "";
 
-            // Trim and collapse multiple spaces into one
             var trimmed = input.Trim();
-            return TrimAndCollapseSpaces().Replace(trimmed, " ");
+
+            // Collapse whitespace runs into one space
+            // Example: "  Abigail   Valdez " -> "Abigail Valdez"
+            return CollapseWhitespaceRegex().Replace(trimmed, " ");
         }
 
         [GeneratedRegex(@"\s+")]
-        private static partial Regex TrimAndCollapseSpaces();
+        public static partial Regex CollapseWhitespaceRegex();
     }
+
+    internal sealed class JoinConfig
+    {
+        public string FilePath { get; init; } = "";
+
+        public string LeftSheetName { get; init; } = "";
+        public string RightSheetName { get; init; } = "";
+
+        public string OutputSheetName { get; init; } = "Joined";
+        public bool OverwriteOutputSheet { get; init; } = true;
+
+        public string InventoryJoinKeyHeader { get; init; } = "displayName";
+        public string UsersJoinKeyHeader { get; init; } = "displayName";
+
+        public List<BringOverColumn> ColumnsToBringOver { get; init; } = [];
+
+    }
+
+    internal readonly record struct BringOverColumn(string UsersHeader, string OutputHeader);
 }
